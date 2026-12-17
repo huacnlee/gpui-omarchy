@@ -164,16 +164,42 @@ impl Theme {
             }
         };
         // Derive neutral layers from the user's colors, never another theme.
-        let surface =
-            color(&["lighter_background"])?.unwrap_or_else(|| mix(background, foreground, 0.05));
-        let inset =
-            color(&["dark_background"])?.unwrap_or_else(|| mix(background, foreground, 0.08));
+        // A shared ink must work on every neutral layer that carries it.
+        // If a layer reverses polarity, use the canvas for that layer alone.
+        let limit = contrasting_ink(background);
+        let layer = |fill| {
+            if contrast(fill, limit) >= MIN_CONTRAST {
+                fill
+            } else {
+                background
+            }
+        };
+        let surface = layer(
+            color(&["lighter_background"])?.unwrap_or_else(|| mix(background, foreground, 0.05)),
+        );
+        let inset = layer(
+            color(&["dark_background"])?.unwrap_or_else(|| mix(background, foreground, 0.08)),
+        );
+        let panels = [background, surface];
+        let neutrals = [background, surface, inset];
+        let foreground = readable(foreground, limit, &neutrals);
+        let secondary = readable(mix(background, foreground, 0.75), limit, &neutrals);
+        // Selection ink may be the canvas itself (inverted terminal selections).
+        // Headings need the strongest emphasis when that fallback is unusable.
         let bright =
             color(&["bright_foreground", "selection_foreground", "cursor"])?.unwrap_or(foreground);
-        let secondary = mix(background, foreground, 0.75);
-        let danger = required(&["red", "color1"])?;
-        let warning = required(&["yellow", "color3"])?;
-        let success = required(&["green", "color2"])?;
+        let bright = if panels
+            .iter()
+            .all(|&bg| contrast(bg, bright) >= MIN_CONTRAST)
+        {
+            bright
+        } else {
+            limit
+        };
+        let accent = readable(accent, limit, &panels);
+        let danger = readable(required(&["red", "color1"])?, limit, &panels);
+        let warning = readable(required(&["yellow", "color3"])?, limit, &panels);
+        let success = readable(required(&["green", "color2"])?, limit, &panels);
         let chart = chart_palette(
             accent,
             &[
@@ -187,20 +213,13 @@ impl Theme {
             ],
             background,
         );
-        let black: Hsla = rgb(0x000000).into();
-        let white: Hsla = rgb(0xffffff).into();
-        let on_accent = if contrast(accent, black) > contrast(accent, white) {
-            black
-        } else {
-            white
-        };
         Ok(Self {
             name: name.to_owned().into(),
             appearance,
             background,
             foreground,
             accent,
-            on_accent,
+            on_accent: contrasting_ink(accent),
             surface,
             inset,
             bright,
@@ -217,6 +236,48 @@ impl Theme {
             mono_font: crate::theme::default_mono_font(),
         })
     }
+    // Inverted selections often use the canvas itself as the text color.
+    pub(crate) fn selection_ink(&self, preferred: Hsla) -> Hsla {
+        [preferred, self.background]
+            .into_iter()
+            .find(|&ink| contrast(self.selection, ink) >= MIN_CONTRAST)
+            .unwrap_or_else(|| contrasting_ink(self.selection))
+    }
+}
+
+const MIN_CONTRAST: f32 = 4.5;
+
+fn contrasting_ink(background: Hsla) -> Hsla {
+    let black = rgb(0x000000).into();
+    let white = rgb(0xffffff).into();
+    if contrast(background, black) > contrast(background, white) {
+        black
+    } else {
+        white
+    }
+}
+
+// Keep readable theme colors exact. For the others, tint or shade just
+// enough to pass on every relevant surface, to one 8-bit channel step.
+fn readable(ink: Hsla, limit: Hsla, surfaces: &[Hsla]) -> Hsla {
+    let passes = |color| {
+        surfaces
+            .iter()
+            .all(|&bg| contrast(bg, color) >= MIN_CONTRAST)
+    };
+    if passes(ink) {
+        return ink;
+    }
+    let (mut low, mut high) = (0., 1.);
+    for _ in 0..8 {
+        let mid = (low + high) / 2.;
+        if passes(mix(ink, limit, mid)) {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    mix(ink, limit, high)
 }
 
 /// Series colors start from the accent and take the palette's hues in order,
@@ -318,12 +379,12 @@ mod tests {
         cx.run_until_parked();
         fs::write(
             second.join("colors.toml"),
-            ANSI.replace("#205ea6", "#7aa2f7"),
+            ANSI.replace("#205ea6", "#204080"),
         )
         .unwrap();
         std::os::unix::fs::symlink(&second, current.join("next")).unwrap();
         fs::rename(current.join("next"), current.join("theme")).unwrap();
-        wait_for_theme(cx, |theme| theme.accent == Hsla::from(rgb(0x7aa2f7)));
+        wait_for_theme(cx, |theme| theme.accent == Hsla::from(rgb(0x204080)));
 
         fs::write(second.join("colors.toml"), "broken").unwrap();
         wait_for_theme(cx, |theme| theme.name.as_ref() == "Tokyo Night");
@@ -476,7 +537,7 @@ mod tests {
         });
         fs::write(
             current.join("colors.toml"),
-            ANSI.replace("#205ea6", "#ffffff"),
+            ANSI.replace("#205ea6", "#112233"),
         )
         .unwrap();
         cx.dispatcher
@@ -485,7 +546,7 @@ mod tests {
         cx.update(|cx| {
             assert_eq!(cx.global::<Theme>().accent, Hsla::from(rgb(0x7aa2f7)));
             Theme::follow_system_from_home(Some(home.path().into()), cx);
-            assert_eq!(cx.global::<Theme>().accent, Hsla::from(rgb(0xffffff)));
+            assert_eq!(cx.global::<Theme>().accent, Hsla::from(rgb(0x112233)));
         });
         fs::write(current.join("colors.toml"), ANSI).unwrap();
         wait_for_theme(cx, |theme| theme.accent == Hsla::from(rgb(0x205ea6)));
@@ -574,8 +635,14 @@ mod tests {
     fn semantic_palette_preserves_explicit_roles() {
         let source = "mode = 'dark'\nbackground = '#1a1b26'\nforeground = '#a9b1d6'\naccent = '#7aa2f7'\nred = '#f7768e'\ngreen = '#9ece6a'\nyellow = '#e0af68'\nlighter_background = '#24283b'\nselection = '#292e42'\n";
         let theme = Theme::from_colors_toml("Custom", source).unwrap();
+        assert_eq!(theme.foreground, Hsla::from(rgb(0xa9b1d6)));
+        assert_eq!(theme.accent, Hsla::from(rgb(0x7aa2f7)));
         assert_eq!(theme.surface, Hsla::from(rgb(0x24283b)));
         assert_eq!(theme.selection, Hsla::from(rgb(0x292e42)));
+        assert_eq!(theme.tokens().accent_foreground, theme.bright);
+        assert_eq!(theme.danger, Hsla::from(rgb(0xf7768e)));
+        assert_eq!(theme.warning, Hsla::from(rgb(0xe0af68)));
+        assert_eq!(theme.success, Hsla::from(rgb(0x9ece6a)));
     }
     #[test]
     fn chart_series_start_at_accent_and_skip_indistinct_hues() {
@@ -614,22 +681,96 @@ mod tests {
     fn missing_current_directory_is_an_error() {
         assert!(Theme::from_current_dir("/nonexistent-omarchy-theme-test/current").is_err());
     }
+
+    fn assert_readable(theme: &Theme) {
+        for ink in [theme.foreground, theme.secondary] {
+            assert!(
+                contrast(theme.inset, ink) >= 4.5,
+                "{} inset {ink:?}",
+                theme.name
+            );
+        }
+        for surface in [theme.background, theme.surface] {
+            for ink in [
+                theme.foreground,
+                theme.bright,
+                theme.secondary,
+                theme.accent,
+                theme.danger,
+                theme.warning,
+                theme.success,
+            ] {
+                assert!(contrast(surface, ink) >= 4.5, "{} {:?}", theme.name, ink);
+            }
+        }
+        assert!(contrast(theme.accent, theme.on_accent) >= 4.5);
+        let tokens = theme.tokens();
+        assert!(contrast(tokens.accent, tokens.accent_foreground) >= 4.5);
+        assert!(contrast(tokens.destructive, tokens.destructive_foreground) >= 4.5);
+    }
+
     #[test]
     fn bundled_themes_have_readable_text_and_statuses() {
         for theme in [Theme::tokyo_night(), Theme::flexoki_light()] {
-            for surface in [theme.background, theme.surface] {
-                for ink in [
-                    theme.foreground,
-                    theme.secondary,
-                    theme.accent,
-                    theme.danger,
-                    theme.warning,
-                    theme.success,
-                ] {
-                    assert!(contrast(surface, ink) >= 4.5, "{} {:?}", theme.name, ink);
-                }
-            }
-            assert!(contrast(theme.accent, theme.on_accent) >= 4.5);
+            assert_readable(&theme);
         }
+    }
+
+    #[test]
+    fn inverted_selection_ink_does_not_hide_headings() {
+        // Aetheria uses the canvas color for text on a teal selection.
+        let source = "background = '#0e091d'
+foreground = '#14b9b5'
+selection_foreground = '#0e091d'
+selection_background = '#14b9b5'
+cursor = '#ff7f41'
+accent = '#be3f50'
+color1 = '#c8e967'
+color2 = '#e20342'
+color3 = '#7cd699'";
+        let theme = Theme::from_colors_toml("Aetheria", source).unwrap();
+        assert_eq!(theme.selection, theme.foreground);
+        assert_eq!(theme.selection_ink(theme.foreground), theme.background);
+        assert_eq!(theme.tokens().accent_foreground, theme.background);
+        assert_eq!(theme.foreground, Hsla::from(rgb(0x14b9b5)));
+        assert_readable(&theme);
+    }
+
+    #[test]
+    fn midtone_canvas_and_selection_keep_readable_inks() {
+        let source = ANSI.replace("#fffcf0", "#777777") + "selection = '#999999'\n";
+        let theme = Theme::from_colors_toml("Midtone", &source).unwrap();
+        assert_readable(&theme);
+        assert!(contrast(theme.selection, theme.selection_ink(theme.background)) >= 4.5);
+    }
+
+    #[test]
+    fn unreadable_cursor_and_inverted_layers_keep_the_canvas() {
+        let source = format!(
+            "{ANSI}cursor = '#fffcf0'\nlighter_background = '#000000'\ndark_background = '#111111'"
+        );
+        let theme = Theme::from_colors_toml("Inverted", &source).unwrap();
+        assert_eq!(theme.background, Hsla::from(rgb(0xfffcf0)));
+        assert_readable(&theme);
+    }
+
+    #[test]
+    fn light_palette_checks_raised_surfaces_and_status_text() {
+        // Gray passes on the canvas but falls below 4.5 on the panel.
+        let source = "background = '#ffffff'
+foreground = '#757575'
+lighter_background = '#cccccc'
+dark_background = '#dddddd'
+bright_foreground = '#ffffff'
+accent = '#ffff00'
+red = '#ff9999'
+green = '#99ff99'
+yellow = '#ffee99'";
+        let theme = Theme::from_colors_toml("Light", source).unwrap();
+        assert_eq!(theme.surface, Hsla::from(rgb(0xcccccc)));
+        // Darkening pale yellow should keep its hue instead of turning it black.
+        let accent: Rgba = theme.accent.into();
+        assert!(accent.r > accent.b && accent.g > accent.b);
+        assert_readable(&theme);
     }
 }

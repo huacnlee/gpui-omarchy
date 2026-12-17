@@ -145,7 +145,7 @@ impl Theme {
         tokens.muted = self.inset;
         tokens.muted_foreground = self.secondary;
         tokens.accent = self.selection;
-        tokens.accent_foreground = self.bright;
+        tokens.accent_foreground = self.selection_ink(self.bright);
         tokens.destructive = self.danger;
         tokens.destructive_foreground = self.background;
         tokens.border = self.border;

@@ -145,6 +145,7 @@ pub fn number_input(state: &Entity<InputState>, cx: &mut App) -> gpui_kit::base:
         state.set_editor_style(t.input_style());
         state.set_text_align(gpui_kit::TextAlign::Center, cx);
     });
+    let hover_ink = t.selection_ink(t.foreground);
     let minus = t.clone();
     gpui_kit::base::NumberInput::new(state)
         .w(rems(7.5))
@@ -171,7 +172,7 @@ pub fn number_input(state: &Entity<InputState>, cx: &mut App) -> gpui_kit::base:
                 .h_full()
                 .text_color(minus.foreground)
                 .bg(minus.surface)
-                .hover(|s| s.bg(minus.selection))
+                .hover(|s| s.bg(minus.selection).text_color(hover_ink))
                 .child(crate::icon(crate::IconName::Minus).size(rems(0.75)))
         })
         .increment_button(move |button| {
@@ -180,7 +181,7 @@ pub fn number_input(state: &Entity<InputState>, cx: &mut App) -> gpui_kit::base:
                 .h_full()
                 .text_color(t.foreground)
                 .bg(t.surface)
-                .hover(|s| s.bg(t.selection))
+                .hover(|s| s.bg(t.selection).text_color(hover_ink))
                 .child(crate::icon(crate::IconName::Plus).size(rems(0.75)))
         })
 }
